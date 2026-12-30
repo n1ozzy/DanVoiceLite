@@ -1,0 +1,14 @@
+/local/
+/local.properties
+/.gradle/
+/.kotlin/
+/.cxx/
+/build/
+*.apk
+*.wav
+*.rvq
+*.gguf
+*.onnx
+*.ort
+*.weights
+.DS_Store

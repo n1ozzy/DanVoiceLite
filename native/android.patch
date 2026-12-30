@@ -1,0 +1,945 @@
+--- backend.h
++++ backend.h
+@@ -10,4 +10,7 @@
+ 
+ #include "ggml-backend.h"
++#include "ggml-cpu.h"
++
++extern bool lite_stopped();
+ #include "ov-error.h"
+ 
+@@ -24,9 +27,9 @@
+ };
+ 
+-// Physical core count heuristic (logical / 2 for HT/SMT).
++// ARM64 on Android has no separate hyperthreads.
+ // Used for GGML CPU thread count: GEMM shares SIMD units across hyperthreads,
+ // so one thread per physical core is optimal.
+ static int backend_cpu_n_threads(void) {
+-    int n = (int) std::thread::hardware_concurrency() / 2;
++    int n = (int) std::thread::hardware_concurrency();
+     return n > 0 ? n : 1;
+ }
+@@ -58,4 +61,5 @@
+         }
+     }
++    ggml_backend_cpu_set_abort_callback(cpu, [](void *) { return lite_stopped(); }, nullptr);
+     return cpu;
+ }
+--- pipeline-codec.cpp
++++ pipeline-codec.cpp
+@@ -104,88 +104,5 @@
+     }
+ 
+-    // DAC encoder mirrors the same private weight ctx pattern. It is the
+-    // counterpart of the decoder used during the encode side of the codec
+-    // pipeline (waveform -> latent), and reuses the same load helpers.
+-    if (!dac_enc_load(&pc->dac_enc, pc->gguf, backend)) {
+-        dac_free(&pc->dac);
+-        wctx_free(&pc->wctx);
+-        gf_close(&pc->gguf);
+-        return false;
+-    }
+-
+-    // SemanticEncoder refines the HuBERT semantic features before the joint
+-    // fc + RVQ encode stage. Its private weight ctx mirrors the DAC pattern
+-    // for consistency, even though it has no per-tensor transforms.
+-    if (!sem_enc_load(&pc->sem_enc, pc->gguf, backend)) {
+-        dac_enc_free(&pc->dac_enc);
+-        dac_free(&pc->dac);
+-        wctx_free(&pc->wctx);
+-        gf_close(&pc->gguf);
+-        return false;
+-    }
+-
+-    // HuBERT feature_extractor: 7 conv stack with GroupNorm on layer 0 and
+-    // GELU on every layer. Cumulative stride 320 over 16 kHz audio.
+-    if (!hubert_feat_load(&pc->hubert_feat, pc->gguf, backend)) {
+-        sem_enc_free(&pc->sem_enc);
+-        dac_enc_free(&pc->dac_enc);
+-        dac_free(&pc->dac);
+-        wctx_free(&pc->wctx);
+-        gf_close(&pc->gguf);
+-        return false;
+-    }
+-
+-    // HuBERT feature_projection: LN(512) + Linear(512, 768). Bridges the
+-    // feature_extractor (T fast layout) to the transformer encoder which
+-    // operates in C-first layout (C fast, T slow).
+-    if (!hubert_proj_load(&pc->hubert_proj, pc->gguf, backend)) {
+-        hubert_feat_free(&pc->hubert_feat);
+-        sem_enc_free(&pc->sem_enc);
+-        dac_enc_free(&pc->dac_enc);
+-        dac_free(&pc->dac);
+-        wctx_free(&pc->wctx);
+-        gf_close(&pc->gguf);
+-        return false;
+-    }
+-
+-    // HuBERT encoder init block: grouped pos_conv_embed (residual add) +
+-    // first LayerNorm. Sits between feature_projection and the 12-layer stack.
+-    if (!hubert_enc_init_load(&pc->hubert_enc_init, pc->gguf, backend)) {
+-        hubert_proj_free(&pc->hubert_proj);
+-        hubert_feat_free(&pc->hubert_feat);
+-        sem_enc_free(&pc->sem_enc);
+-        dac_enc_free(&pc->dac_enc);
+-        dac_free(&pc->dac);
+-        wctx_free(&pc->wctx);
+-        gf_close(&pc->gguf);
+-        return false;
+-    }
+-
+-    // HuBERT transformer encoder: 12 Post-LN layers loaded in sequence. Each
+-    // layer owns its own backend buffer for clean lifecycle. On failure at
+-    // index i, we unwind layers [0, i) before the rest of the chain.
+-    for (int i = 0; i < HUBERT_NUM_LAYERS; i++) {
+-        if (!hubert_layer_load(&pc->hubert_layers[i], pc->gguf, backend, i)) {
+-            for (int j = 0; j < i; j++) {
+-                hubert_layer_free(&pc->hubert_layers[j]);
+-            }
+-            hubert_enc_init_free(&pc->hubert_enc_init);
+-            hubert_proj_free(&pc->hubert_proj);
+-            hubert_feat_free(&pc->hubert_feat);
+-            sem_enc_free(&pc->sem_enc);
+-            dac_enc_free(&pc->dac_enc);
+-            dac_free(&pc->dac);
+-            wctx_free(&pc->wctx);
+-            gf_close(&pc->gguf);
+-            return false;
+-        }
+-    }
+-    size_t stack_bytes = 0;
+-    for (int i = 0; i < HUBERT_NUM_LAYERS; i++) {
+-        stack_bytes += ggml_backend_buffer_get_size(pc->hubert_layers[i].weight_buf);
+-    }
+-    ov_log(OV_LOG_INFO, "[HuBERT-Stack] Loaded: %d layers, hidden=%d heads=%d ffn=%d, weights %.1f MB",
+-           HUBERT_NUM_LAYERS, HUBERT_HIDDEN, HUBERT_NUM_HEADS, HUBERT_FFN_INNER, (float) stack_bytes / (1024 * 1024));
+-
++    // DAN ships pre-encoded references. Only the decoder is packaged.
+     // All weights are now on the backend. The mmap is no longer needed.
+     gf_close(&pc->gguf);
+--- maskgit-tts.h
++++ maskgit-tts.h
+@@ -140,9 +140,10 @@
+                                              uint32_t *            ctr_lo_inout = nullptr) {
+     const int K       = prompt->K;
+-    const int B_prime = prompt->B_prime;
++    // With CFG off only the conditioned prediction contributes to the result.
++    const int B_prime = cfg.guidance_scale == 0 ? 1 : prompt->B_prime;
+     const int S       = prompt->S_max;
+     const int V       = pt->lm.audio_vocab_size;
+     const int mask_id = pt->lm.audio_mask_id;
+-    if (T <= 0 || K <= 0 || S <= 0) {
++    if (prompt->B_prime != 2 || T <= 0 || K <= 0 || S <= 0) {
+         return {};
+     }
+@@ -169,12 +170,24 @@
+     double fwd_total_ms = 0.0;
+ 
+-    // Cache the inputs that stay constant across the 32 MaskGIT steps. The
+-    // attention mask in particular is heavy to convert to F16 (~9 ms on the
+-    // typical voice cloning shape), so building it once amortizes the cost.
+-    MaskgitBatchedCtx batched_ctx;
+-    pipeline_tts_llm_batched_ctx_init(&batched_ctx, prompt->audio_mask.data(), prompt->attention_mask.data(), B_prime,
+-                                      S);
++    // Two graphs share one local prompt, never another voice or request.
++    constexpr int refresh = 8; // CPU prefix reuse interval, independent of the requested step count.
++    PromptCache prefix;
++    prefix.length = S - T;
++    MaskgitBatchedCtx batched_ctx, cached;
++    batched_ctx.prefix = cached.prefix = &prefix;
++    cached.reuse = true;
++    for (auto *ctx : { &batched_ctx, &cached })
++        pipeline_tts_llm_batched_ctx_init(ctx, prompt->audio_mask.data(), nullptr, B_prime, S);
++    struct ReleaseGraphs {
++        PipelineTTS *pt;
++        MaskgitBatchedCtx &full, &reuse;
++        ~ReleaseGraphs() {
++            pipeline_tts_llm_batched_ctx_free(pt, &reuse);
++            pipeline_tts_llm_batched_ctx_free(pt, &full);
++        }
++    } guard{pt, batched_ctx, cached};
+ 
+     for (int step = 0; step < cfg.num_step; step++) {
++        if (lite_stopped()) return {};
+         int k_demask = sched[step];
+         if (k_demask <= 0) {
+@@ -182,132 +195,37 @@
+         }
+ 
+-        const char *                                hidden_dump = (step == 0 && dump_dir) ? dump_dir : nullptr;
+-        const std::chrono::steady_clock::time_point fwd_t0      = std::chrono::steady_clock::now();
+-        std::vector<float>                          logits_full =
+-            pipeline_tts_llm_forward_batched(pt, prompt->input_ids.data(), &batched_ctx, K, T, hidden_dump);
+-        const std::chrono::steady_clock::time_point fwd_t1 = std::chrono::steady_clock::now();
+-        fwd_total_ms += std::chrono::duration<double, std::milli>(fwd_t1 - fwd_t0).count();
+-
+-        // The forward returns either the full B'*V*K*S logits (debug path,
+-        // hidden_dump set) or just the audio window 2*V*K*T (production path).
+-        // Adapt the offsets accordingly.
+-        const bool   audio_only    = (hidden_dump == nullptr);
+-        const size_t per_audio     = (size_t) V * (size_t) K * (size_t) T;
+-        const size_t per_full_item = (size_t) V * (size_t) K * (size_t) S;
+-        const size_t expected      = audio_only ? 2 * per_audio : (size_t) B_prime * per_full_item;
+-        if (logits_full.size() != expected) {
+-            fprintf(stderr, "[MaskGIT] FATAL: forward returned %zu f32 (expected %zu)\n", logits_full.size(), expected);
+-            pipeline_tts_llm_batched_ctx_free(pt, &batched_ctx);
+-            return {};
+-        }
+-
+-        // Extract cond and uncond logits at audio positions, layout [K, T, V].
+-        // Audio-only path: cond and uncond are already compact [V, K, T] per
+-        // row, source index = (t * K + k) * V on each row.
+-        // Full path: cond row 0 audio is at S range [audio_start_cond, S),
+-        // uncond row 1 audio is at [0, T).
+-        std::vector<float> c_log((size_t) K * (size_t) T * (size_t) V);
+-        std::vector<float> u_log((size_t) K * (size_t) T * (size_t) V);
+-        const float *      src_cond = audio_only ? logits_full.data() : logits_full.data() + 0 * per_full_item;
+-        const float * src_uncond = audio_only ? logits_full.data() + per_audio : logits_full.data() + 1 * per_full_item;
+-        for (int k = 0; k < K; k++) {
+-            for (int t = 0; t < T; t++) {
+-                size_t cond_off = audio_only ? ((size_t) t * K + k) * V : ((size_t) (audio_start_cond + t) * K + k) * V;
+-                size_t uncond_off = ((size_t) t * K + k) * V;
+-                size_t dst_off    = ((size_t) k * T + t) * V;
+-                std::copy(src_cond + cond_off, src_cond + cond_off + V, c_log.begin() + dst_off);
+-                std::copy(src_uncond + uncond_off, src_uncond + uncond_off + V, u_log.begin() + dst_off);
+-            }
+-        }
+-
+-        // Dump LM logits at step 0 only, layout [K, T, V] for both cond and
+-        // uncond rows. The Python side mirrors this layout via a hook on
+-        // _predict_tokens_with_scoring.
+-        if (step == 0 && dump_dir) {
+-            DebugDumper dbg;
+-            debug_init(&dbg, dump_dir);
+-            debug_dump_3d(&dbg, "lm-logits-step0-cond", c_log.data(), K, T, V);
+-            debug_dump_3d(&dbg, "lm-logits-step0-uncond", u_log.data(), K, T, V);
+-        }
+-
+-        // CFG + log_softmax pipeline. Result shape [K, T, V].
+-        // log_probs[v] = log_softmax(c_log_softmax + g * (c_log_softmax - u_log_softmax)).
+-        std::vector<float> log_probs((size_t) K * (size_t) T * (size_t) V);
+-        for (int k = 0; k < K; k++) {
+-            for (int t = 0; t < T; t++) {
+-                size_t  off = ((size_t) k * T + t) * V;
+-                float * c   = c_log.data() + off;
+-                float * u   = u_log.data() + off;
+-                float * lp  = log_probs.data() + off;
+-
+-                if (cfg.guidance_scale != 0.0f) {
+-                    maskgit_log_softmax_inplace(c, V);
+-                    maskgit_log_softmax_inplace(u, V);
+-                    for (int v = 0; v < V; v++) {
+-                        lp[v] = c[v] + cfg.guidance_scale * (c[v] - u[v]);
+-                    }
+-                    maskgit_log_softmax_inplace(lp, V);
+-                } else {
+-                    for (int v = 0; v < V; v++) {
+-                        lp[v] = c[v];
+-                    }
+-                    maskgit_log_softmax_inplace(lp, V);
++        auto &graph = step % refresh ? cached : batched_ctx;
++        auto start = std::chrono::steady_clock::now();
++        if (!pipeline_tts_llm_forward_batched(pt, prompt->input_ids.data(), &graph, K, T)) return {};
++        fwd_total_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
++
++        // Consume [T, K, V] CPU views before the next step overwrites them.
++        const float *cond = ggml_get_data_f32(graph.lm_cond_audio);
++        const float *uncond = B_prime == 2 ? ggml_get_data_f32(graph.lm_uncond_audio) : nullptr;
++        std::vector<int32_t> pred_tokens(K * T);
++        std::vector<float> confidence(K * T, -INFINITY), score(V);
++        for (int k = 0; k < K; ++k) {
++            for (int t = 0; t < T; ++t) {
++                const int slot = k * T + t;
++                if (tokens[slot] != mask_id) {
++                    // One Philox block per class draw, even for an already fixed slot.
++                    if (cfg.class_temperature > 0) ++ctr_lo;
++                    continue;
+                 }
+-                lp[mask_id] = -INFINITY;
+-            }
+-        }
+-
+-        // Predict tokens + confidence per (k, t).
+-        std::vector<int32_t> pred_tokens((size_t) K * (size_t) T);
+-        std::vector<float>   confidence((size_t) K * (size_t) T);
+-        for (int k = 0; k < K; k++) {
+-            for (int t = 0; t < T; t++) {
+-                size_t  off = ((size_t) k * T + t) * V;
+-                float * lp  = log_probs.data() + off;
+-
+-                std::vector<float> work;
+-                float *            sample_src = lp;
+-                if (cfg.class_temperature > 0.0f) {
+-                    work.assign(lp, lp + V);
+-                    maskgit_top_k_filter_inplace(work.data(), V, 0.1f);
+-                    maskgit_gumbel_inplace(work.data(), V, cfg.class_temperature, (int64_t) cfg.seed, ctr_lo);
+-                    sample_src = work.data();
++                const size_t off = ((size_t) t * K + k) * V;
++                for (int v = 0; v < V; ++v) {
++                    const float c = cond[off + v];
++                    score[v] = uncond ? c + cfg.guidance_scale * (c - uncond[off + v]) : c;
+                 }
+-                int   best_v = 0;
+-                float best   = sample_src[0];
+-                for (int v = 1; v < V; v++) {
+-                    if (sample_src[v] > best) {
+-                        best   = sample_src[v];
+-                        best_v = v;
+-                    }
++                maskgit_log_softmax_inplace(score.data(), V);
++                score[mask_id] = -INFINITY;
++                auto best = std::max_element(score.begin(), score.end());
++                confidence[slot] = *best - k * cfg.layer_penalty_factor;
++                if (cfg.class_temperature > 0) {
++                    maskgit_top_k_filter_inplace(score.data(), V, 0.1f);
++                    maskgit_gumbel_inplace(score.data(), V, cfg.class_temperature, (int64_t) cfg.seed, ctr_lo);
++                    best = std::max_element(score.begin(), score.end());
+                 }
+-                pred_tokens[(size_t) k * T + t] = best_v;
+-
+-                float max_lp = lp[0];
+-                for (int v = 1; v < V; v++) {
+-                    if (lp[v] > max_lp) {
+-                        max_lp = lp[v];
+-                    }
+-                }
+-                confidence[(size_t) k * T + t] = max_lp;
+-            }
+-        }
+-
+-        // Dump pred_tokens and confidence at step 0 only, before the layer
+-        // penalty so the dump matches Python _predict_tokens_with_scoring.
+-        if (step == 0 && dump_dir) {
+-            DebugDumper dbg;
+-            debug_init(&dbg, dump_dir);
+-            int kt_shape[2]  = { K, T };
+-            int ktv_shape[3] = { K, T, V };
+-            debug_dump_i32_as_f32(&dbg, "mg-pred-tokens-step0", pred_tokens.data(), kt_shape, 2);
+-            debug_dump_2d(&dbg, "mg-scores-step0", confidence.data(), K, T);
+-            debug_dump(&dbg, "mg-log-probs-step0", log_probs.data(), ktv_shape, 3);
+-        }
+-
+-        // Apply layer penalty: scores -= k * layer_penalty_factor.
+-        for (int k = 0; k < K; k++) {
+-            for (int t = 0; t < T; t++) {
+-                confidence[(size_t) k * T + t] -= (float) k * cfg.layer_penalty_factor;
++                pred_tokens[slot] = best - score.begin();
+             }
+         }
+@@ -316,13 +234,4 @@
+         if (cfg.position_temperature > 0.0f) {
+             maskgit_gumbel_inplace(confidence.data(), K * T, cfg.position_temperature, (int64_t) cfg.seed, ctr_lo);
+-        }
+-
+-        // Mask scores of slots that are already decoded (token != mask_id).
+-        for (int k = 0; k < K; k++) {
+-            for (int t = 0; t < T; t++) {
+-                if (tokens[(size_t) k * T + t] != mask_id) {
+-                    confidence[(size_t) k * T + t] = -INFINITY;
+-                }
+-            }
+         }
+ 
+@@ -350,5 +259,5 @@
+             prompt->input_ids[((size_t) 0 * K + k) * S + (size_t) (audio_start_cond + t)] = v;
+             // uncond row: input_ids[1, k, t]
+-            prompt->input_ids[((size_t) 1 * K + k) * S + (size_t) t]                      = v;
++            if (B_prime == 2) prompt->input_ids[((size_t) K + k) * S + t] = v;
+         }
+ 
+@@ -364,5 +273,4 @@
+     }
+ 
+-    pipeline_tts_llm_batched_ctx_free(pt, &batched_ctx);
+     return tokens;
+ }
+--- qwen3-enc.h
++++ qwen3-enc.h
+@@ -1,3 +1,4 @@
+ #pragma once
++#include "prefix.h"
+ // qwen3-enc.h: Qwen3 transformer building blocks via ggml
+ //
+@@ -122,5 +123,5 @@
+                                                   bool                  use_flash_attn = true,
+                                                   bool                  clamp_fp16     = false,
+-                                                  int                   B              = 1) {
++                                                  int B = 1, PromptCache *prefix = nullptr) {
+     int D   = c.head_dim;
+     int Nh  = c.n_heads;
+@@ -170,4 +171,5 @@
+     k = ggml_rope_ext(ctx, k, positions, NULL, D, 2, 0, c.rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+ 
++    if (prefix) { k = prefix->apply(ctx, k); v = prefix->apply(ctx, v); }
+     // 5) Permute for flash_attn_ext: [D, X, S(, B)] -> [D, S, X(, B)]
+     q = ggml_permute(ctx, q, 0, 2, 1, 3);
+@@ -232,5 +234,5 @@
+                                               bool                                clamp_fp16     = false,
+                                               std::vector<struct ggml_tensor *> * sub_outs       = nullptr,
+-                                              int                                 B              = 1) {
++                                              int B = 1, PromptCache *prefix = nullptr) {
+     // Self-attention block
+     struct ggml_tensor * norm = qwen3_rms_norm(ctx, hidden, ly->input_layernorm, c.rms_norm_eps);
+@@ -239,5 +241,5 @@
+     }
+     struct ggml_tensor * attn =
+-        qwen3_build_self_attn(ctx, c, ly, norm, positions, mask, S, use_flash_attn, clamp_fp16, B);
++        qwen3_build_self_attn(ctx, c, ly, norm, positions, mask, S, use_flash_attn, clamp_fp16, B, prefix);
+     if (sub_outs) {
+         sub_outs->push_back(attn);
+@@ -285,9 +287,9 @@
+                                                int                                 dump_sub_layer       = -1,
+                                                std::vector<struct ggml_tensor *> * sub_outs             = nullptr,
+-                                               int                                 B                    = 1) {
++                                               int B = 1, PromptCache *prefix = nullptr) {
+     for (int i = 0; i < c.n_layers; i++) {
+         std::vector<struct ggml_tensor *> * subs_for_this = (i == dump_sub_layer) ? sub_outs : nullptr;
+         hidden = qwen3_build_layer(ctx, c, &layers[i], hidden, positions, mask, S, use_flash_attn, clamp_fp16,
+-                                   subs_for_this, B);
++                                   subs_for_this, B, prefix);
+         if (intermediate_indices && intermediates) {
+             for (int idx : *intermediate_indices) {
+--- pipeline-tts.h
++++ pipeline-tts.h
+@@ -78,4 +78,6 @@
+ // the single forward can still hand them down unchanged.
+ struct MaskgitBatchedCtx {
++    PromptCache *prefix = nullptr;
++    bool reuse = false;
+     int B_prime;
+     int S;
+@@ -122,22 +124,7 @@
+                                        int                 S);
+ 
+-// Batched version: runs B' independent forwards (cond + uncond stacked).
+-// input_ids  [B', K, S]      row-major (b slow, k mid, s fast). Mutates
+-//                              between MaskGIT steps as tokens get demasked.
+-// ctx                          pre-computed audio_mask / inv / positions /
+-//                              attn_f16 buffers shared across the 32 steps
+-//                              of one chunk. See MaskgitBatchedCtx.
+-// T_audio    when 0, output is the full logits [B', V, K, S] (debug path).
+-//            when > 0, output is the audio-only window concatenated as
+-//            [cond_audio | uncond_audio], each [V, K, T_audio]. cond row
+-//            takes positions [S - T_audio, S), uncond row takes [0, T_audio).
+-//            Avoids transferring ~5.6x more data on the GPU->CPU bus.
+-// Output     either [B', V, K, S] (T_audio == 0) or 2*V*K*T_audio (T_audio > 0).
+-std::vector<float> pipeline_tts_llm_forward_batched(PipelineTTS *       pt,
+-                                                    const int32_t *     input_ids,
+-                                                    MaskgitBatchedCtx * ctx,
+-                                                    int                 K,
+-                                                    int                 T_audio         = 0,
+-                                                    const char *        dump_hidden_dir = nullptr);
++// The synchronous CPU graph owns the two output views until the next run.
++bool pipeline_tts_llm_forward_batched(PipelineTTS *pt, const int32_t *input_ids,
++                                      MaskgitBatchedCtx *ctx, int K, int T_audio);
+ 
+ // Release the static LM graph held by the context. Resets the scheduler so a
+--- pipeline-tts.cpp
++++ pipeline-tts.cpp
+@@ -7,4 +7,5 @@
+ 
+ #include "pipeline-tts.h"
++#include "pack.h"
+ 
+ #include "audio-postproc-stream.h"
+@@ -62,5 +63,5 @@
+     }
+ 
+-    if (!wctx_alloc(&pt->wctx, bp.backend)) {
++    if (!load_projections(pt, bp.backend)) {
+         wctx_free(&pt->wctx);
+         gf_close(&pt->gguf);
+@@ -68,5 +69,6 @@
+     }
+ 
+-    gf_close(&pt->gguf);
++    // Keep the embedding lookup tables mapped until pipeline_tts_free.
++    gf_close(&pt->gguf, true);
+ 
+     // Scheduler: routes ops the GPU backend cannot run (e.g. K-quant
+@@ -87,7 +89,5 @@
+     }
+     wctx_free(&pt->wctx);
+-    // Idempotent: gf_close NULL-checks every handle and zeroes the struct.
+-    // The success path already closed the mmap mid-load; this call is a
+-    // no-op there. The throw path leaves it open and this call releases it.
++    // No tensor references the read-only asset after wctx_free.
+     gf_close(&pt->gguf);
+     *pt = {};
+@@ -445,49 +445,25 @@
+     struct ggml_tensor * inputs_embeds = ggml_add(gctx, text_branch, audio_branch);
+ 
+-    // 28L Qwen3 stack with B = B_prime, mask carried per-row.
+-    struct ggml_tensor * hidden =
+-        qwen3_build_layers(gctx, cfg, pt->lm.layers, pt->lm.final_norm, inputs_embeds, t_positions, t_attn, S,
+-                           pt->use_flash_attn, pt->clamp_fp16, nullptr, nullptr, -1, nullptr, B_prime);
+-
+-    // audio_heads readout. hidden is [H, S, B_prime], audio_heads is [H, V*K],
+-    // mul_mat returns [V*K, S, B_prime] which we reshape to [V, K, S, B_prime].
+-    // Linear memory order [B_prime, S, K, V] matches the per-item layout the
+-    // single forward returns (V*K*S floats per row, B' rows stacked), so the
+-    // MaskGIT decoder reads it without further reshuffle.
+-    struct ggml_tensor * logits_flat = ggml_mul_mat(gctx, pt->lm.audio_heads, hidden);
+-    struct ggml_tensor * logits      = ggml_reshape_4d(gctx, logits_flat, V, K, S, B_prime);
+-    ggml_set_name(logits, "audio_logits");
+-
+-    // Audio truncation: with T_audio > 0 the decoder only reads the audio
+-    // window on cond row 0 (range [S - T_audio, S)) and uncond row 1 (range
+-    // [0, T_audio)). Cutting these views before set_output shrinks the
+-    // GPU->CPU transfer to 2 * V * K * T_audio floats. Math is identical.
+-    struct ggml_tensor * cond_audio   = nullptr;
+-    struct ggml_tensor * uncond_audio = nullptr;
+-    if (T_audio > 0) {
+-        size_t               cond_offset = (size_t) (S - T_audio) * logits->nb[2] + (size_t) 0 * logits->nb[3];
+-        struct ggml_tensor * cond_view =
+-            ggml_view_4d(gctx, logits, V, K, T_audio, 1, logits->nb[1], logits->nb[2], logits->nb[3], cond_offset);
+-        cond_audio = ggml_cont(gctx, cond_view);
+-        ggml_set_name(cond_audio, "cond_audio_logits");
+-        ggml_set_output(cond_audio);
+-
+-        size_t               uncond_offset = (size_t) 0 * logits->nb[2] + (size_t) 1 * logits->nb[3];
+-        struct ggml_tensor * uncond_view =
+-            ggml_view_4d(gctx, logits, V, K, T_audio, 1, logits->nb[1], logits->nb[2], logits->nb[3], uncond_offset);
+-        uncond_audio = ggml_cont(gctx, uncond_view);
+-        ggml_set_name(uncond_audio, "uncond_audio_logits");
+-        ggml_set_output(uncond_audio);
+-    } else {
+-        ggml_set_output(logits);
+-    }
+-
++    // Single utterance, as in DAN's MLX sampler. The second pass sees only
++    // target frames, without any text, reference or padding tokens.
++    if (B_prime > 2 || T_audio < 1 || T_audio > S) { ggml_free(gctx); return false; }
++    auto project = [&](int start, int count, PromptCache *prefix) {
++        auto *x = ggml_view_2d(gctx, inputs_embeds, H, count, inputs_embeds->nb[1], start * inputs_embeds->nb[1]);
++        size_t offset = prefix && ctx->reuse ? prefix->length * sizeof(int32_t) : 0;
++        auto *positions = ggml_view_1d(gctx, t_positions, count, offset);
++        auto *hidden = qwen3_build_layers(gctx, cfg, pt->lm.layers, pt->lm.final_norm, x, positions,
++                                          nullptr, count, false, pt->clamp_fp16, nullptr, nullptr, -1, nullptr, 1, prefix);
++        auto *target = ggml_view_2d(gctx, hidden, H, T_audio, hidden->nb[1], (count - T_audio) * hidden->nb[1]);
++        auto *audio = ggml_mul_mat(gctx, pt->lm.audio_heads, target);
++        ggml_set_output(audio);
++        return audio;
++    };
++    if (ctx->prefix) ctx->prefix->index = 0;
++    const int skip = ctx->reuse ? S - T_audio : 0;
++    auto *cond_audio = project(skip, S - skip, ctx->prefix);
++    auto *uncond_audio = B_prime == 2 ? project(S, T_audio, nullptr) : nullptr;
+     struct ggml_cgraph * graph = ggml_new_graph_custom(gctx, n_max_nodes, false);
+-    if (T_audio > 0) {
+-        ggml_build_forward_expand(graph, cond_audio);
+-        ggml_build_forward_expand(graph, uncond_audio);
+-    } else {
+-        ggml_build_forward_expand(graph, logits);
+-    }
++    ggml_build_forward_expand(graph, cond_audio);
++    if (uncond_audio) ggml_build_forward_expand(graph, uncond_audio);
+     if (!static_graph_alloc(&ctx->lm_graph, pt->backend, pt->sched, graph)) {
+         ov_log(OV_LOG_ERROR, "[LM-Forward-Batched] sched_alloc_graph failed (B'=%d K=%d S=%d)", B_prime, K, S);
+@@ -506,5 +482,5 @@
+     ctx->lm_cond_audio   = cond_audio;
+     ctx->lm_uncond_audio = uncond_audio;
+-    ctx->lm_logits       = logits;
++    ctx->lm_logits       = nullptr;
+     ctx->lm_key_K        = K;
+     ctx->lm_key_T_audio  = T_audio;
+@@ -523,67 +499,23 @@
+ }
+ 
+-// Batched LLM forward: single graph that fuses B' independent forwards on the
+-// trailing batch dim. Used for the cond + uncond CFG batching where row 0 is
+-// the cond row and row 1 is the uncond row, both running on the same S window.
+-// The static graph is built once per shape and replayed with a fresh input_ids
+-// upload per step. Pre-computed buffers (mask_f, inv_mask_f, positions,
+-// attn_f16) come from the ctx, shared across the 32 MaskGIT steps of a chunk.
+-std::vector<float> pipeline_tts_llm_forward_batched(PipelineTTS *       pt,
+-                                                    const int32_t *     input_ids,
+-                                                    MaskgitBatchedCtx * ctx,
+-                                                    int                 K,
+-                                                    int                 T_audio,
+-                                                    const char *        dump_hidden_dir) {
++bool pipeline_tts_llm_forward_batched(PipelineTTS *pt, const int32_t *input_ids,
++                                      MaskgitBatchedCtx *ctx, int K, int T_audio) {
+     if (!ctx) {
+         ov_log(OV_LOG_ERROR, "[LM-Forward-Batched] ctx is NULL");
+-        return {};
++        return false;
+     }
+     const int B_prime = ctx->B_prime;
+     const int S       = ctx->S;
+     if (B_prime <= 0 || K <= 0 || S <= 0) {
+-        return {};
++        return false;
+     }
+     if (K > pt->lm.num_audio_codebook) {
+         ov_log(OV_LOG_ERROR, "[LM-Forward-Batched] K=%d exceeds num_audio_codebook=%d", K, pt->lm.num_audio_codebook);
+-        return {};
++        return false;
+     }
+     if (T_audio > S) {
+         ov_log(OV_LOG_ERROR, "[LM-Forward-Batched] T_audio=%d exceeds S=%d", T_audio, S);
+-        return {};
+-    }
+-    // Hidden-state debug dumps still go through the single-forward path so the
+-    // cond and uncond rows land in their own bin files.
+-    if (dump_hidden_dir) {
+-        const int          V        = pt->lm.audio_vocab_size;
+-        const size_t       per_item = (size_t) V * (size_t) K * (size_t) S;
+-        std::vector<float> out((size_t) B_prime * per_item);
+-        for (int b = 0; b < B_prime; b++) {
+-            const int32_t * ids_b  = input_ids + (size_t) b * (size_t) K * (size_t) S;
+-            const int32_t * mask_b = ctx->audio_mask_raw + (size_t) b * (size_t) S;
+-            const int32_t * attn_b =
+-                ctx->has_attn_mask ? ctx->attn_mask_raw + (size_t) b * (size_t) S * (size_t) S : NULL;
+-
+-            const char * hidden_name = nullptr;
+-            char         hidden_buf[64];
+-            if (b == 0) {
+-                hidden_name = "lm-hidden-step0-cond";
+-            } else if (b == 1) {
+-                hidden_name = "lm-hidden-step0-uncond";
+-            } else {
+-                snprintf(hidden_buf, sizeof(hidden_buf), "lm-hidden-step0-b%d", b);
+-                hidden_name = hidden_buf;
+-            }
+-            std::vector<float> logits_b =
+-                pipeline_tts_llm_forward(pt, ids_b, mask_b, attn_b, K, S, dump_hidden_dir, hidden_name);
+-            if (logits_b.size() != per_item) {
+-                ov_log(OV_LOG_ERROR, "[LM-Forward-Batched] dump-mode item %d returned %zu f32 (expected %zu)", b,
+-                       logits_b.size(), per_item);
+-                return {};
+-            }
+-            std::copy(logits_b.begin(), logits_b.end(), out.begin() + (size_t) b * per_item);
+-        }
+-        return out;
+-    }
+-
++        return false;
++    }
+     const int V = pt->lm.audio_vocab_size;
+ 
+@@ -612,5 +544,5 @@
+     if (!ctx->lm_built || ctx->lm_key_K != K || ctx->lm_key_T_audio != T_audio) {
+         if (!lm_batched_graph_build(pt, ctx, K, T_audio)) {
+-            return {};
++            return false;
+         }
+     }
+@@ -638,20 +570,12 @@
+     if (st != GGML_STATUS_SUCCESS) {
+         ov_log(OV_LOG_ERROR, "[LM-Forward-Batched] graph_compute status=%d", (int) st);
+-        return {};
+-    }
+-
+-    std::vector<float> out;
+-    if (T_audio > 0) {
+-        const size_t per_audio = (size_t) V * (size_t) K * (size_t) T_audio;
+-        out.resize(2 * per_audio);
+-        ggml_backend_tensor_get(ctx->lm_cond_audio, out.data(), 0, per_audio * sizeof(float));
+-        ggml_backend_tensor_get(ctx->lm_uncond_audio, out.data() + per_audio, 0, per_audio * sizeof(float));
+-    } else {
+-        const size_t n = ggml_nelements(ctx->lm_logits);
+-        out.resize(n);
+-        ggml_backend_tensor_get(ctx->lm_logits, out.data(), 0, n * sizeof(float));
+-    }
+-
+-    return out;
++        return false;
++    }
++
++    auto readable = [&](const ggml_tensor *t) {
++        return t && t->data && t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) &&
++               ggml_nelements(t) == (int64_t) V * K * T_audio && t->buffer && ggml_backend_buffer_is_host(t->buffer);
++    };
++    return readable(ctx->lm_cond_audio) && (B_prime == 1 || readable(ctx->lm_uncond_audio));
+ }
+ 
+@@ -835,4 +759,5 @@
+                                                        const std::string &   instruct,
+                                                        int                   T_override,
++                                                       float                 speed,
+                                                        float                 chunk_duration_sec,
+                                                        float                 chunk_threshold_sec,
+@@ -855,5 +780,5 @@
+     // Estimated tokens for the full text. Chunking trigger uses the same
+     // estimator as the single-shot path for consistency with upstream.
+-    int T_total = (T_override > 0) ? T_override : duration_estimate_tokens(text, ref_text, ext_ref_T);
++    int T_total = (T_override > 0) ? T_override : duration_estimate_tokens(text, ref_text, ext_ref_T, speed);
+ 
+     int  threshold_frames = (int) (chunk_threshold_sec * (float) frame_rate);
+@@ -927,5 +852,5 @@
+             const std::string & this_ref_text = first_no_ref ? std::string() : prompt_text;
+ 
+-            int Ti = duration_estimate_tokens(ct, this_ref_text, this_T);
++            int Ti = duration_estimate_tokens(ct, this_ref_text, this_T, speed);
+ 
+             // Dump intermediate tensors only for chunk 0 so cossim tests
+@@ -1050,4 +975,5 @@
+                                                      const std::string &   instruct,
+                                                      int                   T_override,
++                                                     float                 speed,
+                                                      float                 chunk_duration_sec,
+                                                      float                 chunk_threshold_sec,
+@@ -1135,5 +1061,5 @@
+     // Same chunking decision as the buffered path: single shot below the
+     // threshold, otherwise split on punctuation and chain chunks.
+-    int T_total = (T_override > 0) ? T_override : duration_estimate_tokens(text, ref_text, ext_ref_T);
++    int T_total = (T_override > 0) ? T_override : duration_estimate_tokens(text, ref_text, ext_ref_T, speed);
+ 
+     int  threshold_frames = (int) (chunk_threshold_sec * (float) frame_rate);
+@@ -1192,5 +1118,5 @@
+             const std::string & this_ref_text = first_no_ref ? std::string() : prompt_text;
+ 
+-            int          Ti             = duration_estimate_tokens(ct, this_ref_text, this_T);
++            int          Ti             = duration_estimate_tokens(ct, this_ref_text, this_T, speed);
+             const char * chunk_dump_dir = (i == 0) ? dump_dir : NULL;
+ 
+@@ -1471,5 +1397,5 @@
+     if (params->on_chunk) {
+         ov_status rc = tts_synthesize_long_stream_internal(
+-            pt, pc, tok, text, lang, instruct, params->T_override, params->chunk_duration_sec,
++            pt, pc, tok, text, lang, instruct, params->T_override, params->speed, params->chunk_duration_sec,
+             params->chunk_threshold_sec, params->denoise, mg_cfg, synth_ref_text, synth_ref_tokens, synth_ref_T,
+             synth_ref_rms, params->dump_dir, &cc, params->on_chunk, params->on_chunk_user_data);
+@@ -1494,5 +1420,5 @@
+ 
+     std::vector<float> audio =
+-        tts_synthesize_long_internal(pt, pc, tok, text, lang, instruct, params->T_override, params->chunk_duration_sec,
++        tts_synthesize_long_internal(pt, pc, tok, text, lang, instruct, params->T_override, params->speed, params->chunk_duration_sec,
+                                      params->chunk_threshold_sec, params->denoise, postproc, mg_cfg, synth_ref_text,
+                                      synth_ref_tokens, synth_ref_T, synth_ref_rms, params->dump_dir, &cc);
+--- gguf-weights.h
++++ gguf-weights.h
+@@ -1,2 +1,3 @@
++#include "assets.h"
+ #pragma once
+ // gguf-weights.h: load model weights from GGUF files
+@@ -39,90 +40,29 @@
+     size_t                file_size;
+     size_t                data_offset;  // gguf_get_data_offset(gguf)
+-#ifdef _WIN32
+-    HANDLE fh;
+-    HANDLE mh;
+-#else
+-    int fd;
+-#endif
++    AAsset *asset;
+ };
+ 
+-static void gf_close(GGUFModel * gf) {
+-    if (gf->gguf) {
+-        gguf_free(gf->gguf);
+-    }
+-    if (gf->meta) {
+-        ggml_free(gf->meta);
+-    }
+-#ifdef _WIN32
+-    if (gf->mapping) {
+-        UnmapViewOfFile(gf->mapping);
+-    }
+-    if (gf->mh) {
+-        CloseHandle(gf->mh);
+-    }
+-    if (gf->fh && gf->fh != INVALID_HANDLE_VALUE) {
+-        CloseHandle(gf->fh);
+-    }
+-#else
+-    if (gf->mapping) {
+-        munmap(gf->mapping, gf->file_size);
+-    }
+-    if (gf->fd >= 0) {
+-        close(gf->fd);
+-    }
+-#endif
++static void gf_close(GGUFModel *gf, bool keep_asset = false) {
++    if (gf->gguf) gguf_free(gf->gguf);
++    if (gf->meta) ggml_free(gf->meta);
++    if (keep_asset) { gf->gguf = nullptr; gf->meta = nullptr; return; }
++    if (gf->asset) AAsset_close(gf->asset);
+     *gf = {};
+ }
+ 
+-static bool gf_load(GGUFModel * gf, const char * path) {
++static bool gf_load(GGUFModel *gf, const char *path) {
+     *gf = {};
+-
+-    // mmap the file
+-#ifdef _WIN32
+-    std::wstring wpath = utf8_to_wide(path);
+-    gf->fh =
+-        CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+-    if (gf->fh == INVALID_HANDLE_VALUE) {
+-        fprintf(stderr, "[GGUF] Cannot open %s\n", path);
+-        return false;
+-    }
+-    LARGE_INTEGER li;
+-    GetFileSizeEx(gf->fh, &li);
+-    gf->file_size = (size_t) li.QuadPart;
+-    gf->mh        = CreateFileMappingW(gf->fh, NULL, PAGE_READONLY, 0, 0, NULL);
+-    if (!gf->mh) {
+-        CloseHandle(gf->fh);
+-        fprintf(stderr, "[GGUF] CreateFileMapping failed %s\n", path);
+-        return false;
+-    }
+-    gf->mapping = (uint8_t *) MapViewOfFile(gf->mh, FILE_MAP_READ, 0, 0, 0);
+-    if (!gf->mapping) {
+-        CloseHandle(gf->mh);
+-        CloseHandle(gf->fh);
+-        fprintf(stderr, "[GGUF] MapViewOfFile failed %s\n", path);
+-        return false;
+-    }
+-#else
+-    gf->fd = open(path, O_RDONLY);
+-    if (gf->fd < 0) {
+-        fprintf(stderr, "[GGUF] Cannot open %s\n", path);
+-        return false;
+-    }
+-    struct stat sb;
+-    fstat(gf->fd, &sb);
+-    gf->file_size = (size_t) sb.st_size;
+-    gf->mapping   = (uint8_t *) mmap(NULL, gf->file_size, PROT_READ, MAP_PRIVATE, gf->fd, 0);
+-    if (gf->mapping == MAP_FAILED) {
+-        close(gf->fd);
+-        gf->mapping = NULL;
+-        fprintf(stderr, "[GGUF] Mmap failed %s\n", path);
+-        return false;
+-    }
+-#endif
++    auto file = open_model(path);
++    if (!file) return false;
++    const auto *bytes = static_cast<const uint8_t *>(AAsset_getBuffer(file.get()));
++    if (!bytes) return false;
++    gf->file_size = AAsset_getLength64(file.get());
++    gf->mapping = const_cast<uint8_t *>(bytes);
++    gf->asset = file.release();
+ 
+     // Parse GGUF header, create tensor metadata context
+     struct ggml_context *   meta   = NULL;
+     struct gguf_init_params params = { /*no_alloc=*/true, /*ctx=*/&meta };
+-    gf->gguf                       = gguf_init_from_file(path, params);
++    gf->gguf                       = gguf_init_from_buffer(gf->mapping, gf->file_size, params);
+     if (!gf->gguf) {
+         fprintf(stderr, "[GGUF] Failed to parse %s\n", path);
+--- bpe.h
++++ bpe.h
+@@ -1,2 +1,3 @@
++#include "assets.h"
+ #pragma once
+ // bpe.h, Qwen3/GPT-2 byte-level BPE tokenizer (CPU-only, no dependencies)
+@@ -404,5 +405,5 @@
+ 
+     struct gguf_init_params gp  = { true, NULL };
+-    struct gguf_context *   ctx = gguf_init_from_file(gguf_path, gp);
++    struct gguf_context *   ctx = model_metadata(gguf_path, gp);
+     if (!ctx) {
+         fprintf(stderr, "[BPE] Failed to open %s\n", gguf_path);
+@@ -460,5 +461,5 @@
+ static bool bpe_load_omnivoice_specials(BPETokenizer * tok, const char * gguf_path) {
+     struct gguf_init_params gp  = { true, NULL };
+-    struct gguf_context *   ctx = gguf_init_from_file(gguf_path, gp);
++    struct gguf_context *   ctx = model_metadata(gguf_path, gp);
+     if (!ctx) {
+         fprintf(stderr, "[BPE] Failed to open %s for specials\n", gguf_path);
+--- duration-estimator.h
++++ duration-estimator.h
+@@ -1215,5 +1215,6 @@
+ static int duration_estimate_tokens(const std::string & target_text,
+                                     const std::string & ref_text,
+-                                    int                 ref_audio_tokens) {
++                                    int                 ref_audio_tokens,
++                                    float               speed = 1.f) {
+     std::string rt;
+     int         rd;
+@@ -1226,5 +1227,5 @@
+     }
+     float est    = duration_estimate(target_text, rt, (float) rd);
+-    int   tokens = (int) est;
++    int   tokens = (int) (est / speed);
+     if (tokens < 1) {
+         tokens = 1;
+--- omnivoice.h
++++ omnivoice.h
+@@ -253,4 +253,5 @@
+     // abi_version >= 3. The streaming path always post filters.
+     bool postproc;
++    float speed; // Private Android build. Scale duration estimates without forcing a single chunk.
+ };
+ 
+--- omnivoice.cpp
++++ omnivoice.cpp
+@@ -37,4 +37,5 @@
+ struct ov_context {
+     BackendPair   bp;
++    ggml_threadpool_t workers = nullptr;
+     PipelineTTS   pt;
+     PipelineCodec pc;
+@@ -189,4 +190,5 @@
+     p->instruct                = nullptr;
+     p->T_override              = 0;
++    p->speed                   = 1.0f;
+     p->chunk_duration_sec      = 15.0f;
+     p->chunk_threshold_sec     = 30.0f;
+@@ -249,4 +251,9 @@
+         }
+ 
++        // A single serial CPU lane serves every TTS step and the codec.
++        auto pool = ggml_threadpool_params_default(backend_cpu_n_threads());
++        pool.poll = 0; // Sleep between renders, including during dictation.
++        ov->workers = ggml_threadpool_new(&pool);
++        ggml_backend_cpu_set_threadpool(ov->bp.cpu_backend, ov->workers);
+         if (!pipeline_tts_load(&ov->pt, params->model_path, ov->bp, params->use_fa, params->clamp_fp16)) {
+             ov_throw("ov_init: pipeline_tts_load failed for '%s'", params->model_path);
+@@ -286,4 +293,5 @@
+     pipeline_tts_free(&ov->pt);
+     backend_release(ov->bp.backend, ov->bp.cpu_backend);
++    ggml_threadpool_free(ov->workers);
+     delete ov;
+ }
+--- prompt-tts.h
++++ prompt-tts.h
+@@ -8,5 +8,4 @@
+ //   input_ids       [B', K, S_max] int32   B' = 2*B (cond rows then uncond)
+ //   audio_mask      [B', S_max]    int32   0 / 1
+-//   attention_mask  [B', S_max, S_max] int32   0 / 1
+ //
+ // Cond rows hold the full prompt (style + text + target audio mask slots).
+@@ -33,5 +32,4 @@
+     std::vector<int32_t> input_ids;       // [B', K, S_max]
+     std::vector<int32_t> audio_mask;      // [B', S_max]
+-    std::vector<int32_t> attention_mask;  // [B', S_max, S_max]
+ };
+ 
+@@ -272,5 +270,4 @@
+     out->input_ids.assign((size_t) out->B_prime * (size_t) K * (size_t) c_len, mask_id);
+     out->audio_mask.assign((size_t) out->B_prime * (size_t) c_len, 0);
+-    out->attention_mask.assign((size_t) out->B_prime * (size_t) c_len * (size_t) c_len, 0);
+ 
+     auto cond_at = [&](int k, int s) -> int32_t & {
+@@ -321,26 +318,4 @@
+     }
+ 
+-    auto attn_at = [&](int b, int sq, int skv) -> int32_t & {
+-        return out->attention_mask[((size_t) b * (size_t) c_len + (size_t) sq) * (size_t) c_len + (size_t) skv];
+-    };
+-
+-    // Cond row: full bidirectional attention on the c_len window.
+-    for (int sq = 0; sq < c_len; sq++) {
+-        for (int skv = 0; skv < c_len; skv++) {
+-            attn_at(0, sq, skv) = 1;
+-        }
+-    }
+-
+-    // Uncond row: full bidirectional inside the u_len target window, diagonal
+-    // pads on the trailing positions [u_len, c_len).
+-    for (int sq = 0; sq < u_len; sq++) {
+-        for (int skv = 0; skv < u_len; skv++) {
+-            attn_at(1, sq, skv) = 1;
+-        }
+-    }
+-    for (int sq = u_len; sq < c_len; sq++) {
+-        attn_at(1, sq, sq) = 1;
+-    }
+-
+     fprintf(stderr, "[Prompt] Built: B'=%d K=%d S=%d N1=%d N2=%d Sref=%d Stgt=%d c_len=%d u_len=%d denoise=%d\n",
+             out->B_prime, K, out->S_max, N1, N2, Sref, Stgt, c_len, u_len, (int) (denoise && Sref > 0));

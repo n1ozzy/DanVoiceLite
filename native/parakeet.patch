@@ -1,0 +1,66 @@
+--- offline-transducer-nemo-model.cc
++++ offline-transducer-nemo-model.cc
+@@ -13,4 +13,5 @@
+ #if __ANDROID_API__ >= 9
++#include <unistd.h>
+ #include "android/asset_manager.h"
+ #include "android/asset_manager_jni.h"
+ #endif
+@@ -58,20 +59,25 @@
+         env_(ORT_LOGGING_LEVEL_ERROR),
+         sess_opts_(GetSessionOptions(config)),
+         allocator_{} {
+-    {
+-      auto buf = ReadFile(mgr, config.transducer.encoder_filename);
+-      InitEncoder(buf.data(), buf.size());
+-    }
+-
+-    {
+-      auto buf = ReadFile(mgr, config.transducer.decoder_filename);
+-      InitDecoder(buf.data(), buf.size());
+-    }
+-
+-    {
+-      auto buf = ReadFile(mgr, config.transducer.joiner_filename);
+-      InitJoiner(buf.data(), buf.size());
+-    }
++    // The APK stores each ORT graph uncompressed. Retain the AAssets for
++    // as long as ORT holds pointers to the embedded weight buffers.
++    sess_opts_.AddConfigEntry("session.use_ort_model_bytes_directly", "1");
++    sess_opts_.AddConfigEntry("session.use_ort_model_bytes_for_initializers", "1");
++    sess_opts_.AddConfigEntry("session.disable_prepacking", "1");
++    // On 2 GiB Automotive, retaining scratch space across different window
++    // sizes evicts encoder weights. Larger devices benefit from reuse.
++    if (sysconf(_SC_PHYS_PAGES) * sysconf(_SC_PAGESIZE) <= (2LL << 30)) sess_opts_.DisableCpuMemArena();
++    auto load = [&](const std::string& path, auto init) {
++      auto* file = AAssetManager_open(mgr, path.c_str(), AASSET_MODE_BUFFER);
++      if (!file) throw std::runtime_error("Missing Parakeet asset");
++      assets_.emplace_back(file, AAsset_close);
++      auto* data = AAsset_getBuffer(file);
++      if (!data) throw std::runtime_error("Cannot map Parakeet asset");
++      (this->*init)(const_cast<void*>(data), AAsset_getLength64(file));
++    };
++    load(config.transducer.encoder_filename, &Impl::InitEncoder);
++    load(config.transducer.decoder_filename, &Impl::InitDecoder);
++    load(config.transducer.joiner_filename, &Impl::InitJoiner);
+   }
+ 
+   std::vector<Ort::Value> RunEncoder(Ort::Value features,
+@@ -295,6 +299,7 @@
+  private:
+   OfflineModelConfig config_;
+   Ort::Env env_;
++  std::vector<std::unique_ptr<AAsset, decltype(&AAsset_close)>> assets_;
+   Ort::SessionOptions sess_opts_;
+   Ort::AllocatorWithDefaultOptions allocator_;
+ 
+--- CMakeLists.txt
++++ CMakeLists.txt
+@@ -974,3 +974,7 @@
+   DEPENDS ${sources})
+ 
+ add_custom_target(check DEPENDS clang-tidy-check)
++
++add_library(parakeet SHARED "${PARAKEET_JNI}")
++target_link_libraries(parakeet PRIVATE sherpa-onnx-core)
++target_link_options(parakeet PRIVATE "-Wl,--exclude-libs,ALL")

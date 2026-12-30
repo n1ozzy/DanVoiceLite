@@ -1,0 +1,28 @@
+cmake_minimum_required(VERSION 3.22.1)
+project(voice_lite LANGUAGES C CXX ASM)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+set(OV "${CMAKE_CURRENT_SOURCE_DIR}/../local/omni")
+foreach(OPT BUILD_SHARED_LIBS GGML_NATIVE GGML_METAL GGML_OPENMP GGML_BLAS GGML_BUILD_TESTS GGML_BUILD_EXAMPLES GGML_LLAMAFILE GGML_BACKEND_DL)
+    set(${OPT} OFF CACHE BOOL "" FORCE)
+endforeach()
+add_compile_definitions(GGML_MAX_NAME=128)
+add_compile_options(-O3)
+add_subdirectory("${OV}/ggml" ggml EXCLUDE_FROM_ALL)
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/version.h" "#define OMNIVOICE_VERSION \"c860954\"\n")
+
+# Apply the Android CPU adaptations to a build copy of the pinned engine.
+set(port "${CMAKE_CURRENT_BINARY_DIR}/android")
+file(GLOB headers CONFIGURE_DEPENDS "${OV}/src/*.h")
+foreach(file ${headers} "${OV}/src/omnivoice.cpp" "${OV}/src/pipeline-tts.cpp" "${OV}/src/pipeline-codec.cpp")
+    get_filename_component(name "${file}" NAME)
+    configure_file("${file}" "${port}/${name}" COPYONLY)
+endforeach()
+set(diff "${CMAKE_CURRENT_SOURCE_DIR}/android.patch")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${diff}")
+execute_process(COMMAND patch -sf -p0 -i "${diff}" WORKING_DIRECTORY "${port}" COMMAND_ERROR_IS_FATAL ANY)
+add_library(voice SHARED voice.cpp
+    "${port}/omnivoice.cpp" "${port}/pipeline-codec.cpp" "${port}/pipeline-tts.cpp")
+target_include_directories(voice PRIVATE "${port}" . ../local "${OV}" "${OV}/src"
+                          "${OV}/ggml/src" "${CMAKE_CURRENT_BINARY_DIR}")
+target_link_libraries(voice PRIVATE ggml ggml-cpu ggml-base log android)
