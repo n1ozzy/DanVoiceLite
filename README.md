@@ -58,9 +58,11 @@ The adapter targets `pl.dan.lite` explicitly. It does not change the default ass
 
 The optional third argument to `speak` accepts `AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE` or `AudioAttributes.USAGE_ASSISTANT`. The client requests transient focus as playback starts, allowing ducking for [navigation guidance](https://developer.android.com/training/cars/apps/navigation#provide-audio-guidance). The two-argument overload leaves audio focus with the host. The head unit owns [routing and mixing](https://source.android.com/docs/automotive/audio/audio-focus). The service starts the callback after the first clip is ready. Test cold and warm starts on the target unit before scheduling time-sensitive prompts. Call `stop()` for superseded instructions. Replaying a cached phrase does not measure new synthesis.
 
-## Build from the complete project ZIP
+## Build from a clone or the complete project ZIP
 
-Extract the ZIP and open the directory containing `gradlew` and `settings.gradle.kts`. Use JDK 17, Android SDK 35, build tools 35.0.0, NDK 27.2.12479018, CMake 3.22.1 and Python 3.12. Set `ANDROID_HOME` to the SDK directory or select the SDK in Android Studio. Gradle may need the network for its first dependency download. The app itself works offline.
+For Git, run `git clone https://github.com/n1ozzy/DanVoiceLite.git` and enter `DanVoiceLite`. On the first Gradle sync or build, the build script downloads the 1.2 GB project archive from this repository's release, checks its SHA-256 digest and restores missing model, native library and engine source directories. It leaves existing directories and tracked speaker prompts alone. A full ZIP already has those inputs. An offline Gradle invocation skips the download.
+
+Open the directory containing `gradlew` and `settings.gradle.kts`. Use JDK 17, Android SDK 35, build tools 35.0.0, NDK 27.2.12479018, CMake 3.22.1 and Python 3.12. Set `ANDROID_HOME` to the SDK directory or select the SDK in Android Studio. Gradle may need the network for its first dependency download. The app itself works offline.
 
 ```sh
 ./gradlew assembleDebug
