@@ -1,5 +1,21 @@
 # DAN Voice Lite
 
+## Download 0.6
+
+| What you want to do | Download |
+| --- | --- |
+| Install the standalone app | [Android ARM64 APK](https://github.com/n1ozzy/DanVoiceLite/releases/download/v0.6/DAN-Voice-Lite.apk) |
+| Give the app to a car integrator | [APK, Polish setup guide and Java adapter in one ZIP](https://github.com/n1ozzy/DanVoiceLite/releases/download/v0.6/DAN-Voice-Lite-0.6.zip) |
+| Build on a different computer | [Complete Android project with models, libraries and engine sources](https://github.com/n1ozzy/DanVoiceLite/releases/download/v0.6/Voice-Lite-0.6-project.zip) |
+
+Use the complete project ZIP for a fresh machine. GitHub's automatic source archives omit the large model files. The [four voice references](local/assets/voices) and [speech settings](local/assets/speech.json) are tracked in this repository. Each speaker uses an encoded OmniVoice prompt (`.rvq`) and a transcript (`.txt`). No desktop DAN install, original WAV library or ElevenLabs account is needed to build or run the bundled voices.
+
+**Model terms.** The bundled [OmniVoice weights](https://huggingface.co/Serveurperso/OmniVoice-GGUF#license) are licensed for noncommercial use under CC BY-NC 4.0. See [model and runtime credits](THIRD_PARTY.md).
+
+The APK is a development build signed with the Android debug certificate. It was exercised on Android Automotive 13 and Android 15 emulators. Check microphone access, speaker routing and time to first audio on the actual head unit. Installation leaves the factory assistant unchanged.
+
+## What runs on the device
+
 One offline APK for ARM64 Android 8+ (API 26–35 targeted). The screen edits or dictates text and reads it in a selected voice. The same worker serves Android `TextToSpeech` and `SpeechRecognizer` clients. No network permission, server, translator, chat model or background microphone.
 
 * `Microphone.kt` captures mono PCM at 16 kHz. Parakeet TDT runs through Sherpa's NeMo transducer. Capture begins while the model warms up. Each partial uses a recent window with overlapping context and aligns repeated words by timestamp. The next update waits for the selected interval or 1.5 times the previous decode time, whichever is longer, up to 8 seconds. Stop drains the pending device buffer. The final pass can correct the entire utterance up to 30 seconds. On longer input it revisits the tail. On devices with at most 2 GiB RAM, ONNX Runtime releases scratch space between passes.
@@ -42,9 +58,21 @@ The adapter targets `pl.dan.lite` explicitly. It does not change the default ass
 
 The optional third argument to `speak` accepts `AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE` or `AudioAttributes.USAGE_ASSISTANT`. The client requests transient focus as playback starts, allowing ducking for [navigation guidance](https://developer.android.com/training/cars/apps/navigation#provide-audio-guidance). The two-argument overload leaves audio focus with the host. The head unit owns [routing and mixing](https://source.android.com/docs/automotive/audio/audio-focus). The service starts the callback after the first clip is ready. Test cold and warm starts on the target unit before scheduling time-sensitive prompts. Call `stop()` for superseded instructions. Replaying a cached phrase does not measure new synthesis.
 
-## Rebuild on the development Mac
+## Build from the complete project ZIP
 
-Use JDK 17, Android SDK 35, build tools 35.0.0, NDK 27.2.12479018, CMake 3.22.1 for Gradle, Ninja and Python 3.12. Set `ANDROID_HOME` and `BUILD` (absolute private cache folder). Keep models, settings, signing keys and voice material out of Git.
+Extract the ZIP and open the directory containing `gradlew` and `settings.gradle.kts`. Use JDK 17, Android SDK 35, build tools 35.0.0, NDK 27.2.12479018, CMake 3.22.1 and Python 3.12. Set `ANDROID_HOME` to the SDK directory or select the SDK in Android Studio. Gradle may need the network for its first dependency download. The app itself works offline.
+
+```sh
+./gradlew assembleDebug
+```
+
+The debug APK is written to `build/outputs/apk/debug/DanVoiceLite-debug.apk`. A different computer normally uses its own debug key. Use a separate test device or the original signing certificate for an in-place update. Never put signing keys in this repository.
+
+The complete archive includes the matching native libraries in `local/libs/arm64-v8a`, the prepared model data in `local/assets/models` and the CMake inputs in `local/omni`. The conversion steps below are only for changing those inputs.
+
+## Rebuild native components and sign a release
+
+Install Ninja and set `BUILD` to an absolute private cache folder. Keep personal configuration and additional voice material outside Git.
 
 With the prepared `local/` directory, run `./build-fast.sh` after native changes, then `./gradlew assembleRelease`. Before signing, align native libraries to 16 KiB and uncompressed model data to 64 bytes. Preserve alignment when signing. Use the existing installation's certificate for in-place updates.
 

@@ -1,5 +1,16 @@
+# The four shipped .rvq/.txt pairs and portable speech.json are tracked explicitly.
+# Keep additional recordings, prompts, model weights and build inputs local.
 /local/
 /local.properties
+/.idea/
+/.env
+/.env.*
+__pycache__/
+*.pyc
+*.keystore
+*.jks
+*.p12
+*.zip
 /.gradle/
 /.kotlin/
 /.cxx/
